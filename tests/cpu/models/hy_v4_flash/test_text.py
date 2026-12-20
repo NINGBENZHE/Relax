@@ -482,3 +482,53 @@ def test_route_profile_counts_physical_assignments_and_rejects_missing_peer(tmp_
     write_counts(str(tmp_path), {str(i): ids for i in range(1, 21)}, cp, 512)
     with pytest.raises(ValueError, match="disagree"):
         aggregate(tmp_path)
+
+
+@pytest.mark.parametrize("cache_enabled", [False, True])
+def test_indexed_packed_checkpoint_mask_lifetime(monkeypatch, cache_enabled):
+    import sys
+    import weakref
+
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.models.hy_v4_flash.attention import Attention
+
+    torch.manual_seed(47)
+    layer = Attention(config(), 1, packed=True)
+    lengths = (7, 9)
+    pos = torch.cat([torch.arange(n) for n in lengths])
+    x = torch.randn(len(pos), 8, requires_grad=True)
+    grad = torch.randn_like(x)
+    expected = layer(x, lengths)
+    params = (x, *(p for p in layer.parameters() if p.requires_grad))
+    grads = torch.autograd.grad(expected, params, grad)
+
+    # Only the FA4 kernel is unavailable on CPU. Use the eager attention math with the real index mask.
+    def flash(q, k, v, sink, cu, n, window, mask, cache, doc):
+        row = torch.arange(n)
+        keep = (row[:, None] >= row) & mask[:, row // layer.compressed_indexer.group]
+        return layer.attend(q, k, v, keep)
+
+    monkeypatch.setitem(
+        sys.modules, "relax.models.hy_v4_flash.fa4", SimpleNamespace(Flash4=SimpleNamespace(apply=flash))
+    )
+    masks = []
+    layer.compressed_indexer.register_forward_hook(lambda mod, args, mask: masks.append(weakref.ref(mask)))
+    ids = torch.tensor([1, 3])
+    replay = {"ids": ids}
+    cache = replay if cache_enabled else None
+    with torch.autograd.graph.save_on_cpu(pin_memory=True):
+        actual = checkpoint(
+            layer.indexed_packed, x, lengths, None, (pos, None, max(lengths)), replay, cache, use_reentrant=True
+        )
+    assert len(masks) == 2
+    for i, ref in enumerate(masks):
+        assert (ref() is not None) == cache_enabled
+        assert (("index", i) in replay) == cache_enabled
+    actual.backward(grad)
+    assert len(masks) == (2 if cache_enabled else 4)
+    assert all(ref() is None for ref in masks)
+    assert list(replay) == ["ids"] and replay["ids"] is ids
+    torch.testing.assert_close(actual, expected)
+    for param, ref_grad in zip(params, grads, strict=True):
+        torch.testing.assert_close(param.grad, ref_grad)

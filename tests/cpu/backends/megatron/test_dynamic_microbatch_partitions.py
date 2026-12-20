@@ -186,3 +186,90 @@ def test_lpt_shards_share_one_step_despite_unequal_counts(data_module, monkeypat
     assert "__lpt_dummy_peer__" not in first
     assert last.get("__is_dummy__", False) == bool(expected_dummy)
     assert last.get("__lpt_dummy_peer__", False) == (not expected_dummy)
+
+
+@pytest.fixture
+def cp16(data_module, monkeypatch):
+    data_module.mpu.get_context_parallel_world_size = lambda: 16
+    data_module.mpu.get_context_parallel_rank = lambda: 0
+    data_module.mpu.get_tensor_model_parallel_world_size = lambda: 1
+    monkeypatch.setattr(data_module.dist, "all_reduce", lambda *a, **kw: None)
+    args = SimpleNamespace(
+        loss_type="sft",
+        task_type="causal_lm",
+        sft_chunked_logits=False,
+        global_batch_size=800,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=16384,
+        sft_packing_strategy="balanced",
+        qkv_format="thd",
+        partial_rollout=False,
+        balance_data=True,
+        allgather_cp=False,
+        qwen38_sft_mok_packing=False,
+        global_packed_thd_cp=True,
+        uses_unsplit_forward=True,
+        min_documents_per_microbatch=16,
+    )
+    monkeypatch.setattr(data_module, "get_args", lambda: args)
+    return args
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "binpack"])
+@pytest.mark.parametrize(
+    "lengths,k",
+    [
+        ([20480] * 400 + [12288] * 400, 50),
+        ([163840] + [128] * 799, 2),
+        ([245760] + [1024] * 15, 1),
+        # Equal-size KK overflows. Each pack can take 13 small rows plus a triple summing to 12.
+        ([n * 17408 for n in (3, 2, 4, 8, 4, 7, 5, 1, 2)] + [4096] * 39, 3),
+    ],
+    ids=["full", "skew", "long", "tight"],
+)
+def test_whole_document_packs(data_module, cp16, strategy, lengths, k):
+    from relax.models.hy_v4_flash.doc_cp import assign
+
+    cp16.sft_packing_strategy = strategy
+    (it,), counts = data_module.get_data_iterator(cp16, [], {"total_lengths": lengths})
+    assert counts == [k] and not it.dummy_micro_batch_offsets
+    assert sorted(i for part in it.micro_batch_indices for i in part) == list(range(len(lengths)))
+    for part in it.micro_batch_indices:
+        physical = [(lengths[i] + 31) // 32 * 32 for i in part]
+        assert sum(physical) <= 262144
+        assert all(assign(physical, 16))
+
+
+@pytest.mark.parametrize("lengths", [[128] * 15, [16385, 16383] + [16384] * 14, [262144] + [32] * 31])
+def test_whole_document_rejects_before_forward(data_module, cp16, lengths):
+    with pytest.raises(ValueError, match="16 documents.*262144 padded tokens"):
+        data_module.get_data_iterator(cp16, [], {"total_lengths": lengths})
+
+
+def test_whole_document_dp_failure_and_lpt_padding(data_module, cp16, monkeypatch):
+    d = data_module
+    cp16.balance_data = False
+    cp16.sft_dp_balance_strategy = "lpt"
+    cp16.num_experts = 8
+    d.mpu.get_data_parallel_world_size = lambda **kw: 2
+    monkeypatch.setattr(d, "PackedSeqParams", SimpleNamespace)
+    raw = {"total_lengths": [64] * 16, "tokens": [torch.arange(64)] * 16, d.ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY: [16]}
+
+    def reduce_counts(bounds, *, op, group):
+        assert op == torch.distributed.ReduceOp.MAX and group == "dp"
+        assert bounds.tolist() == [1, -1, 0]
+        bounds[0] = 2
+        bounds[-1] = failed_step
+
+    monkeypatch.setattr(d.dist, "all_reduce", reduce_counts)
+    failed_step = 1
+    with pytest.raises(ValueError, match="DP rank at step 1"):
+        d.get_data_iterator(cp16, [], raw)
+    failed_step = 0
+    (it,), counts = d.get_data_iterator(cp16, [], raw)
+    assert counts == [2] and it.dummy_micro_batch_offsets == {1}
+    assert len(it.get_next(["tokens"])["tokens"]) == 16
+    dummy = d.get_batch(it, ["tokens"], pack_device=torch.device("cpu"))
+    assert dummy["__is_dummy__"] and not dummy["full_loss_masks"].any()
+    assert dummy["vlm_packed_seq_params"].valid_seqlens_q_cpu == [2] * 16
+    assert dummy["padded_total_lengths"] == [32] * 16

@@ -245,15 +245,17 @@ class Attention(nn.Module):
             else:
                 sl = slice(base, base + n)
                 name = ("index", j)
-                if replay is not None and name in replay:
-                    mask = replay[name]
+                # Raw replay survives checkpointing outside saved-tensor hooks.
+                if cache is not None and name in cache:
+                    mask = cache.pop(name)
                 else:
                     mask = sparse(x[sl], latent[sl], angles[sl])
-                    if replay is not None:
-                        replay[name] = mask
+                    if cache is not None:
+                        cache[name] = mask
                 blocks.append(
                     Flash4.apply(q[sl], k[sl], v[sl], self.learnable_sink_param, None, n, None, mask, cache, j)
                 )
+                del mask
             base += n
         if short:
 

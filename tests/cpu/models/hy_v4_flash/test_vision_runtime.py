@@ -75,6 +75,7 @@ def test_packed_runtime_uses_native_dispatcher_settings():
     )
     provider.configure_runtime(args)
     assert args.pack_sft_head and args.global_packed_thd_cp and args.uses_unsplit_forward
+    assert args.min_documents_per_microbatch == 16
     assert provider.dispatch_sms == 96
     args.hy4_record_routes = "record"
     args.hy4_expert_loads = "loads.json"
@@ -87,3 +88,4 @@ def test_packed_runtime_uses_native_dispatcher_settings():
     args.moe_token_dispatcher_type = "alltoall"
     provider.configure_runtime(args)
     assert provider.dispatch_sms is None and not args.pack_sft_head
+    assert args.min_documents_per_microbatch == 1

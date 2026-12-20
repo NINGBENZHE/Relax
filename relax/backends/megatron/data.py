@@ -2,10 +2,11 @@
 
 import os
 from argparse import Namespace
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import cache
+from itertools import accumulate
 from typing import Any
 
 import numpy as np
@@ -309,6 +310,73 @@ def _split_to_count(
         partition_token_counts.append(sample_length)
 
 
+def _plan_document_packs(lengths: list[int], capacity: int, minimum: int, strategy: str) -> list[list[int]]:
+    """Return an empty plan on failure so DP peers can fail before forward
+    together."""
+    upper = len(lengths) // minimum
+    if not upper or min(lengths) <= 0 or sum(lengths) > capacity * upper:
+        return []
+    bins = (get_binpack_partitions if strategy == "binpack" else _get_first_fit_partitions)(lengths, capacity)
+    count = min(len(bins), upper)
+
+    def valid(parts: list[list[int]]) -> bool:
+        return all(len(p) >= minimum and sum(lengths[i] for i in p) <= capacity for p in parts)
+
+    if strategy == "binpack" and valid(bins):
+        return bins
+    balanced = get_seqlen_balanced_partitions(lengths, count, equal_size=len(lengths) == count * minimum)
+    if valid(balanced):
+        return balanced
+
+    # Place long documents first. Reserve enough short ones to give each CP rank work.
+    order = sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True)
+    # Even the shortest remaining documents must fit alongside the current one.
+    reserve = list(accumulate(sorted(lengths)[: minimum - 1], initial=0))
+    if lengths[order[0]] + reserve[-1] > capacity:
+        return []
+    lower = (sum(lengths) + capacity - 1) // capacity
+    for k in (count, count + 1, count - 1):
+        if not lower <= k <= upper:
+            continue
+        parts: list[list[int]] = [[] for _ in range(k)]
+        loads = [0] * k
+        missing = minimum * k
+
+        def choices(depth: int) -> Iterator[int]:
+            seen = set()
+            for dst in sorted(range(k), key=loads.__getitem__):
+                state = loads[dst], len(parts[dst])
+                if state in seen or (len(lengths) - depth == missing and len(parts[dst]) >= minimum):
+                    continue
+                seen.add(state)
+                need = max(0, minimum - len(parts[dst]) - 1)
+                if loads[dst] + lengths[order[depth]] + reserve[need] <= capacity:
+                    yield dst
+
+        # Limit backtracking to a linear number of placements/undos, without Python recursion.
+        stack = [choices(0)]
+        path = []
+        for _ in range(16 * len(lengths)):
+            dst = next(stack[-1], None)
+            if dst is None:
+                if not path:
+                    break
+                stack.pop()
+                dst = path.pop()
+                loads[dst] -= lengths[parts[dst].pop()]
+                missing += len(parts[dst]) < minimum
+                continue
+            i = order[len(path)]
+            missing -= len(parts[dst]) < minimum
+            parts[dst].append(i)
+            loads[dst] += lengths[i]
+            path.append(dst)
+            if len(path) == len(lengths):
+                return [sorted(part) for part in parts]
+            stack.append(choices(len(path)))
+    return bins if valid(bins) else []
+
+
 def _get_seqlen_partitions_with_dummy_padding(
     seqlens: list[int],
     num_partitions: int,
@@ -316,8 +384,11 @@ def _get_seqlen_partitions_with_dummy_padding(
     packing_strategy: str = "balanced",
     *,
     lpt: bool = False,
+    planned: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], set[int]]:
-    if packing_strategy == "binpack":
+    if planned is not None:
+        partitions = planned
+    elif packing_strategy == "binpack":
         partitions = get_binpack_partitions(seqlens, capacity)
         if lpt and len(partitions) < num_partitions:
             loads = [sum(seqlens[i] for i in part) for part in partitions]
@@ -466,19 +537,20 @@ def mimo_cp_image_rows(tokens, image_token_id, cp_size, cp_rank):
 
 
 def _lpt_dummy_batch(batch: dict, device: torch.device | None) -> dict:
-    """Build one text-only next-token pair.
+    """Build the minimum number of text-only next-token pairs.
 
     Normal packing applies TP/CP and model padding.
     """
     from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD
 
     device = device or batch["tokens"][0].device
+    count = getattr(get_args(), "min_documents_per_microbatch", 1)
     dummy = {
         "__is_dummy__": True,
-        "tokens": [torch.zeros(2, dtype=torch.long, device=device)],
-        "loss_masks": [torch.zeros(2, dtype=torch.int, device=device)],
-        "total_lengths": [2],
-        "response_lengths": [2],
+        "tokens": [torch.zeros(2, dtype=torch.long, device=device)] * count,
+        "loss_masks": [torch.zeros(2, dtype=torch.int, device=device)] * count,
+        "total_lengths": [2] * count,
+        "response_lengths": [2] * count,
     }
     # Preserve metric schemas and step metadata without retaining any image,
     # replay payload, labels or per-token fields from the placeholder row.
@@ -486,7 +558,7 @@ def _lpt_dummy_batch(batch: dict, device: torch.device | None) -> dict:
         if batch.get(key) is not None:
             dummy[key] = batch[key]
     if batch.get("selective_loss_masks_cpu") is not None:
-        dummy["selective_loss_masks_cpu"] = [torch.zeros(2, dtype=torch.int, device="cpu")]
+        dummy["selective_loss_masks_cpu"] = [torch.zeros(2, dtype=torch.int, device="cpu")] * count
     return dummy
 
 
@@ -1694,11 +1766,17 @@ def get_data_iterator(
         elif getattr(args, "mimo_local_image_cp", False):
             samples = [padded_document_length(length, 2 * cp_size) for length in samples]
         num_microbatches = []
+        min_docs = getattr(args, "min_documents_per_microbatch", 1)
+        plans = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):
             start = step_offsets[i]
             end = step_offsets[i + 1]
-            if packing_strategy == "binpack":
+            if min_docs > 1:
+                plan = _plan_document_packs(samples[start:end], micro_batch_token_capacity, min_docs, packing_strategy)
+                plans.append(plan)
+                num_microbatches.append(len(plan))
+            elif packing_strategy == "binpack":
                 num_microbatches.append(len(get_binpack_partitions(samples[start:end], micro_batch_token_capacity)))
             else:
                 num_microbatches.append(
@@ -1709,22 +1787,26 @@ def get_data_iterator(
         # reduced token counts for global MoE loss when a rank needs padding.
         check_moe = lpt and getattr(args, "num_experts", None)
         if check_moe:
-            num_microbatches.append(-num_local_samples)
+            num_microbatches.append(-min(num_microbatches) if plans else -num_local_samples)
+        if plans:
+            # MAX would hide an empty local plan. Share its 1-based step in the same collective.
+            num_microbatches.append(next((i for i, plan in enumerate(plans, 1) if not plan), 0))
         required_num_microbatches = torch.tensor(
             num_microbatches, dtype=torch.int, device=device_utils.make_current_torch_device()
         )
         dist.all_reduce(required_num_microbatches, op=dist.ReduceOp.MAX, group=dp_group)
         if vpp_size > 1:
-            if check_moe:
-                required_num_microbatches[:-1] = _round_up_to_microbatch_group(
-                    required_num_microbatches[:-1], microbatch_group_size_per_vp_stage
-                )
-            else:
-                required_num_microbatches = _round_up_to_microbatch_group(
-                    required_num_microbatches, microbatch_group_size_per_vp_stage
-                )
+            # Only step counts are rounded, never the trailing DP control fields.
+            required_num_microbatches[:num_steps_per_rollout] = _round_up_to_microbatch_group(
+                required_num_microbatches[:num_steps_per_rollout], microbatch_group_size_per_vp_stage
+            )
 
         num_microbatches = required_num_microbatches.tolist()
+        if plans and (failed_step := num_microbatches.pop()):
+            raise ValueError(
+                f"Whole-document packing failed on at least one DP rank at step {failed_step}: "
+                f"need at least {min_docs} documents per microbatch within {micro_batch_token_capacity} padded tokens"
+            )
         if check_moe:
             min_rows = -num_microbatches.pop()
 
@@ -1744,6 +1826,7 @@ def get_data_iterator(
                 micro_batch_token_capacity,
                 packing_strategy=packing_strategy,
                 lpt=lpt,
+                planned=plans[i] if plans else None,
             )
             base_offset = len(micro_batch_indices)
             micro_batch_indices.extend([[idx + start for idx in partition] for partition in partitions])

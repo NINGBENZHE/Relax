@@ -165,6 +165,7 @@ class Hy4Provider(GPTModelProvider):
         if self.record_routes and (self.expert_loads or not flex):
             raise ValueError("HY4 route calibration requires flex and the original expert order")
         args.pack_sft_head = flex
+        args.min_documents_per_microbatch = cp
         if cp > 1:
             if getattr(args, "dynamic_context_parallel", False) or getattr(args, "allgather_cp", False):
                 raise ValueError("HY4 whole-document CP needs static zigzag loss")
